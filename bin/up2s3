@@ -20,6 +20,11 @@ set -euo pipefail
 
 BUCKET="go.brianellissound.com"
 
+# If this upload introduces any brand-new .html pages, run this script
+# afterwards to regenerate the site's root index.html. Skipped (with a
+# notice) if the script isn't present/executable on this machine.
+INDEX_UPDATE_SCRIPT="/Users/brian/Documents/cs/web/index/update.sh"
+
 # Excludes shared by the dry-run and the real sync so the counts match.
 EXCLUDES=(
   --exclude ".claude/*"
@@ -119,6 +124,7 @@ fi
 COUNT=0
 TOTAL=0
 OVERWRITE=0
+NEW_HTML=0
 while IFS= read -r line; do
   case "$line" in
     "(dryrun) upload:"*" to s3://"*) ;;   # an upload action
@@ -135,9 +141,20 @@ while IFS= read -r line; do
     SZ="$(stat -f%z "$LOCAL" 2>/dev/null || echo 0)"
     TOTAL=$((TOTAL + SZ))
   fi
+
+  IS_OVER=0
   if [ "$LIST_OK" -eq 1 ] && grep -Fxq "$KEY" "$EXISTING"; then
+    IS_OVER=1
     OVERWRITE=$((OVERWRITE + 1))
   fi
+
+  # A *new* .html key changes the site index; an overwrite of an existing
+  # one does not. (If we couldn't list the bucket, IS_OVER stays 0, so we
+  # err on the side of refreshing.)
+  case "$KEY" in
+    *.html)
+      [ "$IS_OVER" -eq 0 ] && NEW_HTML=$((NEW_HTML + 1)) ;;
+  esac
 done <<< "$DRY"
 
 NEW=$((COUNT - OVERWRITE))
@@ -150,6 +167,9 @@ if [ "$LIST_OK" -eq 1 ]; then
   info "  Brand new       : $NEW file(s)"
 else
   info "  Overwriting     : unknown (no s3:ListBucket permission)"
+fi
+if [ "$NEW_HTML" -gt 0 ]; then
+  info "  New HTML pages  : $NEW_HTML  (site index will be refreshed after upload)"
 fi
 info ""
 
@@ -190,3 +210,24 @@ fi
 info ""
 info "Done. Synced $SRC_DIR -> $DEST"
 info "If this folder serves a website: https://$BUCKET/$PREFIX/index.html"
+
+# ---- refresh the site index if new HTML pages were added -------------------
+if [ "$NEW_HTML" -gt 0 ]; then
+  info ""
+  if [ -x "$INDEX_UPDATE_SCRIPT" ]; then
+    info "Detected $NEW_HTML new HTML page(s) — refreshing the site index..."
+    info ""
+    if "$INDEX_UPDATE_SCRIPT"; then
+      info ""
+      info "Site index refreshed: https://$BUCKET/"
+    else
+      err "the site-index updater failed (see its output above)."
+      info "Your files uploaded fine — only the root index.html refresh failed."
+      info "Re-run it manually when ready: $INDEX_UPDATE_SCRIPT"
+    fi
+  else
+    info "Detected $NEW_HTML new HTML page(s), but the index updater is not"
+    info "available at: $INDEX_UPDATE_SCRIPT"
+    info "Skipping site-index refresh."
+  fi
+fi

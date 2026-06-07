@@ -23,6 +23,10 @@ It is a safe, generalized replacement for per-folder `upload.sh` scripts.
   - how many files will be uploaded,
   - their total size,
   - how many of those will **overwrite** existing objects (and how many are brand new).
+- **Auto-refreshes the site index.** If the upload introduces any *brand-new*
+  `.html` pages (a new key, not just a changed file), it runs the site-index
+  updater afterwards to regenerate the root `index.html` link list. Overwriting
+  an existing page does not trigger it, since the listing is unchanged.
 - Clear, friendly error handling for the common AWS failure modes: AWS CLI not
   installed, not logged in / no credentials, expired tokens, access denied,
   missing bucket, and clock skew.
@@ -84,6 +88,11 @@ BUCKET="go.brianellissound.com"
 
 Excluded patterns (`.git`, `.claude`, `.DS_Store`, `up2s3`, `upload.sh`) are
 defined just below it in the `EXCLUDES` array.
+
+The site-index updater that runs when new `.html` pages are detected is set by
+`INDEX_UPDATE_SCRIPT` (default
+`/Users/brian/Documents/cs/web/index/update.sh`). If that path isn't present on
+the machine, the refresh is skipped with a notice and the upload still succeeds.
 
 ## Safety
 
