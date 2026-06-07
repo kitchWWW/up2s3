@@ -1,0 +1,192 @@
+#!/usr/bin/env bash
+#
+# up2s3 — upload every file in the current folder to S3.
+#
+# Uploads the contents of the current working directory to:
+#     s3://go.brianellissound.com/<folder-name>/
+# where <folder-name> is the basename of the current directory.
+#
+# Example: run inside /Users/brian/Documents/cs/web/links and it uploads to
+#     s3://go.brianellissound.com/links/   ->  https://go.brianellissound.com/links/index.html
+#
+# Uses `aws s3 sync` WITHOUT --delete, so it ONLY ever adds new or changed
+# files. It never deletes or replaces anything outside this subfolder, and
+# never removes anything from the bucket.
+#
+# Before uploading it prints diagnostics: how many files will be uploaded,
+# their total size, and how many of those will overwrite existing objects.
+
+set -euo pipefail
+
+BUCKET="go.brianellissound.com"
+
+# Excludes shared by the dry-run and the real sync so the counts match.
+EXCLUDES=(
+  --exclude ".claude/*"
+  --exclude ".git/*"
+  --exclude ".DS_Store"
+  --exclude "*/.DS_Store"
+  --exclude "up2s3"
+  --exclude "upload.sh"
+)
+
+# ---- helpers ----------------------------------------------------------------
+err()  { printf '\033[31merror:\033[0m %s\n' "$1" >&2; }
+info() { printf '%s\n' "$1"; }
+
+# Human-readable bytes (e.g. 1536 -> "1.5 KiB").
+human() {
+  awk -v b="$1" 'BEGIN{
+    split("B KiB MiB GiB TiB PiB", u, " ");
+    i=1; while (b>=1024 && i<6){ b/=1024; i++ }
+    if (i==1) printf "%d %s", b, u[i]; else printf "%.1f %s", b, u[i];
+  }'
+}
+
+# ---- preflight: aws CLI present --------------------------------------------
+if ! command -v aws >/dev/null 2>&1; then
+  err "the AWS CLI ('aws') is not installed or not on your PATH."
+  info "Install it with: brew install awscli"
+  exit 1
+fi
+
+# ---- resolve source dir and prefix -----------------------------------------
+SRC_DIR="$(pwd -P)"
+PREFIX="$(basename "$SRC_DIR")"
+
+if [ "$SRC_DIR" = "/" ] || [ -z "$PREFIX" ] || [ "$PREFIX" = "." ]; then
+  err "refusing to run from '$SRC_DIR' — run up2s3 from inside the folder you want to upload."
+  exit 1
+fi
+
+if [ -z "$(find "$SRC_DIR" -maxdepth 1 -mindepth 1 ! -name '.DS_Store' -print -quit)" ]; then
+  err "no files found in '$SRC_DIR' to upload."
+  exit 1
+fi
+
+# ---- preflight: are we logged in? ------------------------------------------
+if ! IDENTITY="$(aws sts get-caller-identity --query Arn --output text 2>/tmp/up2s3_sts_err)"; then
+  STS_ERR="$(cat /tmp/up2s3_sts_err 2>/dev/null || true)"
+  rm -f /tmp/up2s3_sts_err
+  err "not authenticated with AWS."
+  case "$STS_ERR" in
+    *ExpiredToken*|*expired*)
+      info "Your credentials have expired. Refresh them (e.g. 'aws sso login' or renew your keys) and try again." ;;
+    *"Unable to locate credentials"*|*NoCredentials*)
+      info "No credentials found. Configure them with 'aws configure' (or 'aws sso login') and try again." ;;
+    *)
+      info "AWS said:"
+      printf '  %s\n' "$STS_ERR" >&2 ;;
+  esac
+  exit 1
+fi
+rm -f /tmp/up2s3_sts_err
+
+DEST="s3://$BUCKET/$PREFIX/"
+
+# ---- diagnostics: what would sync upload? ----------------------------------
+info "Identity    : $IDENTITY"
+info "Source      : $SRC_DIR"
+info "Destination : $DEST"
+info ""
+info "Analyzing changes..."
+
+# 1) Ask sync (dry run) exactly which files it would upload.
+if ! DRY="$(aws s3 sync "$SRC_DIR" "$DEST" --dryrun --no-progress "${EXCLUDES[@]}" 2>/tmp/up2s3_dry_err)"; then
+  DRY_ERR="$(cat /tmp/up2s3_dry_err 2>/dev/null || true)"
+  rm -f /tmp/up2s3_dry_err
+  err "could not analyze the bucket."
+  case "$DRY_ERR" in
+    *AccessDenied*|*"Access Denied"*) info "Access denied listing s3://$BUCKET/$PREFIX/ — you may lack s3:ListBucket permission." ;;
+    *NoSuchBucket*)                   info "The bucket '$BUCKET' does not exist or is in a different account." ;;
+    *ExpiredToken*|*expired*)         info "Credentials expired. Refresh them and try again." ;;
+    *)                                printf '  %s\n' "$DRY_ERR" >&2 ;;
+  esac
+  exit 1
+fi
+rm -f /tmp/up2s3_dry_err
+
+# 2) Build the set of existing object keys under the prefix (for overwrite count).
+#    Degrade gracefully if listing isn't permitted.
+EXISTING="$(mktemp)"; trap 'rm -f "$EXISTING"' EXIT
+LIST_OK=1
+if ! aws s3api list-objects-v2 --bucket "$BUCKET" --prefix "$PREFIX/" \
+      --query 'Contents[].Key' --output text 2>/dev/null | tr '\t' '\n' > "$EXISTING"; then
+  LIST_OK=0
+fi
+
+# 3) Walk the dry-run plan: count files, sum sizes, count overwrites.
+COUNT=0
+TOTAL=0
+OVERWRITE=0
+while IFS= read -r line; do
+  case "$line" in
+    "(dryrun) upload:"*" to s3://"*) ;;   # an upload action
+    *) continue ;;
+  esac
+  # Destination is everything after the final " to s3://"; robust to spaces.
+  DST="${line##* to s3://}"          # -> bucket/prefix/key
+  KEY="${DST#"$BUCKET"/}"            # -> prefix/key
+  REL="${KEY#"$PREFIX"/}"           # -> path relative to SRC_DIR
+  LOCAL="$SRC_DIR/$REL"
+
+  COUNT=$((COUNT + 1))
+  if [ -f "$LOCAL" ]; then
+    SZ="$(stat -f%z "$LOCAL" 2>/dev/null || echo 0)"
+    TOTAL=$((TOTAL + SZ))
+  fi
+  if [ "$LIST_OK" -eq 1 ] && grep -Fxq "$KEY" "$EXISTING"; then
+    OVERWRITE=$((OVERWRITE + 1))
+  fi
+done <<< "$DRY"
+
+NEW=$((COUNT - OVERWRITE))
+
+info ""
+info "  Files to upload : $COUNT"
+info "  Total size      : $(human "$TOTAL")"
+if [ "$LIST_OK" -eq 1 ]; then
+  info "  Overwriting     : $OVERWRITE existing object(s)"
+  info "  Brand new       : $NEW file(s)"
+else
+  info "  Overwriting     : unknown (no s3:ListBucket permission)"
+fi
+info ""
+
+if [ "$COUNT" -eq 0 ]; then
+  info "Everything is already up to date — nothing to upload."
+  exit 0
+fi
+
+# ---- the real upload --------------------------------------------------------
+info "Uploading (additive only, no deletes)..."
+info ""
+
+set +e
+aws s3 sync "$SRC_DIR" "$DEST" --no-progress "${EXCLUDES[@]}" \
+  2> >(tee /tmp/up2s3_sync_err >&2)
+STATUS=$?
+set -e
+
+SYNC_ERR="$(cat /tmp/up2s3_sync_err 2>/dev/null || true)"
+rm -f /tmp/up2s3_sync_err
+
+if [ "$STATUS" -ne 0 ]; then
+  err "upload failed (aws exit code $STATUS)."
+  case "$SYNC_ERR" in
+    *AccessDenied*|*"Access Denied"*)
+      info "Access denied — your account lacks s3:PutObject permission on s3://$BUCKET/$PREFIX/." ;;
+    *NoSuchBucket*)
+      info "The bucket '$BUCKET' does not exist or is in a different account/region." ;;
+    *ExpiredToken*|*expired*)
+      info "Credentials expired mid-upload. Refresh them and re-run — already-uploaded files will be skipped." ;;
+    *RequestTimeTooSkewed*)
+      info "Your system clock is out of sync with AWS. Fix the time and try again." ;;
+    *) : ;;
+  esac
+  exit "$STATUS"
+fi
+
+info ""
+info "Done. Synced $SRC_DIR -> $DEST"
+info "If this folder serves a website: https://$BUCKET/$PREFIX/index.html"
