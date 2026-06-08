@@ -30,6 +30,13 @@ It is a safe, generalized replacement for per-folder `upload.sh` scripts.
 - Clear, friendly error handling for the common AWS failure modes: AWS CLI not
   installed, not logged in / no credentials, expired tokens, access denied,
   missing bucket, and clock skew.
+- **Guards against accidental mass uploads:**
+  - Refuses to run from your home directory, the standard macOS folders
+    directly under it (`Desktop`, `Documents`, `Downloads`, …), or any
+    directory that sits directly under `/` (e.g. `/Users`, `/Applications`).
+    Run it from inside the specific subfolder you actually want to publish.
+  - If an upload would push **more than 100 files** or **more than 500 MiB**, it
+    prints the source/destination and asks you to confirm before anything ships.
 
 ## Example run
 
@@ -99,6 +106,18 @@ the machine, the refresh is skipped with a notice and the upload still succeeds.
 `up2s3` runs `aws s3 sync` **without `--delete`**. By design it can only add or
 overwrite objects *within* the `<folder-name>/` prefix. It cannot delete data,
 and it cannot touch any other prefix in the bucket.
+
+To guard against pointing it at the wrong place, it also:
+
+- **Refuses to run from top-level folders** — your home directory, the standard
+  macOS folders directly under it (`Desktop`, `Documents`, `Downloads`,
+  `Library`, `Movies`, `Music`, `Pictures`, `Public`, `Applications`), and any
+  directory that is a direct child of `/`. These almost always hold huge or
+  unrelated trees, so running there is treated as a mistake.
+- **Asks for confirmation on large uploads** — if the planned upload exceeds
+  **100 files** or **500 MiB**, it shows the source and destination and waits
+  for a `y`/`yes` before uploading. Both thresholds are configurable near the
+  top of `bin/up2s3` via `CONFIRM_FILES` and `CONFIRM_BYTES`.
 
 ## License
 

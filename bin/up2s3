@@ -20,6 +20,11 @@ set -euo pipefail
 
 BUCKET="go.brianellissound.com"
 
+# Safety thresholds: if an upload would push more than this many files, or more
+# than this many bytes, ask for confirmation before proceeding.
+CONFIRM_FILES=100
+CONFIRM_BYTES=$((500 * 1024 * 1024))   # 500 MiB
+
 # If this upload introduces any brand-new .html pages, run this script
 # afterwards to regenerate the site's root index.html. Skipped (with a
 # notice) if the script isn't present/executable on this machine.
@@ -63,6 +68,44 @@ if [ "$SRC_DIR" = "/" ] || [ -z "$PREFIX" ] || [ "$PREFIX" = "." ]; then
   err "refusing to run from '$SRC_DIR' — run up2s3 from inside the folder you want to upload."
   exit 1
 fi
+
+# ---- guard: refuse to run from home / desktop / other top-level dirs --------
+# These directories typically hold huge or unrelated trees; running here is
+# almost always a mistake that would mass-upload the wrong files. Run up2s3
+# from inside the specific subfolder you actually want to publish.
+#
+# Refused:
+#   - the home directory itself
+#   - the standard macOS folders directly under it (Desktop, Documents, ...)
+#   - any directory that sits directly under "/" (e.g. /Users, /Applications)
+FORBIDDEN=(
+  "$HOME"
+  "$HOME/Desktop"
+  "$HOME/Documents"
+  "$HOME/Downloads"
+  "$HOME/Library"
+  "$HOME/Movies"
+  "$HOME/Music"
+  "$HOME/Pictures"
+  "$HOME/Public"
+  "$HOME/Applications"
+)
+for forbidden in "${FORBIDDEN[@]}"; do
+  if [ "$SRC_DIR" = "$forbidden" ]; then
+    err "refusing to run from '$SRC_DIR' — this is a top-level folder."
+    info "Run up2s3 from inside the specific subfolder you want to upload."
+    exit 1
+  fi
+done
+# A path with no second slash (e.g. "/Users", "/Applications") is a direct
+# child of "/" — also off-limits.
+case "$SRC_DIR" in
+  /*/*) : ;;  # two or more levels deep — fine
+  /*)
+    err "refusing to run from '$SRC_DIR' — this is a top-level system folder."
+    info "Run up2s3 from inside the specific subfolder you want to upload."
+    exit 1 ;;
+esac
 
 if [ -z "$(find "$SRC_DIR" -maxdepth 1 -mindepth 1 ! -name '.DS_Store' -print -quit)" ]; then
   err "no files found in '$SRC_DIR' to upload."
@@ -176,6 +219,32 @@ info ""
 if [ "$COUNT" -eq 0 ]; then
   info "Everything is already up to date — nothing to upload."
   exit 0
+fi
+
+# ---- guard: large uploads need confirmation --------------------------------
+# Crossing either threshold is a strong hint that up2s3 is pointed at the wrong
+# folder, so make the user confirm the destination before anything ships.
+if [ "$COUNT" -gt "$CONFIRM_FILES" ] || [ "$TOTAL" -gt "$CONFIRM_BYTES" ]; then
+  printf '\033[33mwarning:\033[0m this is a large upload (%d files, %s).\n' "$COUNT" "$(human "$TOTAL")" >&2
+  info "Make sure you are in the right folder:"
+  info "  Source      : $SRC_DIR"
+  info "  Destination : $DEST"
+  info ""
+  if [ ! -t 0 ] && [ ! -e /dev/tty ]; then
+    err "large upload needs confirmation, but there is no terminal to ask. Aborting."
+    exit 1
+  fi
+  printf 'Continue with the upload? [y/N] ' >&2
+  REPLY=""
+  if [ -e /dev/tty ]; then
+    read -r REPLY < /dev/tty
+  else
+    read -r REPLY
+  fi
+  case "$REPLY" in
+    [yY]|[yY][eE][sS]) info "" ;;
+    *) err "aborted — nothing was uploaded."; exit 1 ;;
+  esac
 fi
 
 # ---- the real upload --------------------------------------------------------
