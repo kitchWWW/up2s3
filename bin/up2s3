@@ -14,11 +14,43 @@
 # never removes anything from the bucket.
 #
 # Before uploading it prints diagnostics: how many files will be uploaded,
-# their total size, and how many of those will overwrite existing objects.
+# their total size, how many of those will overwrite existing objects, and a
+# per-file list of the changes. It then ALWAYS asks for confirmation before
+# anything ships.
+#
+# Skipping files (.up2s3)
+# -----------------------
+# Any folder (the one you run from, or any subfolder) may contain a `.up2s3`
+# file listing things to skip, one pattern per line, like a simple .gitignore.
+# Patterns are relative to the folder holding that .up2s3 file:
+#   # comment              ignored
+#   node_modules/          that name at any depth below this folder (file or dir)
+#   *.psd                  any matching file at any depth below this folder
+#   /drafts                anchored: only drafts directly in this folder
+#   assets/raw             contains a slash: anchored to this folder
+# `*` matches across folders (so `**` works too); `?` and `[abc]` also work.
+# `!` negation is NOT supported (such lines are skipped with a warning).
+#
+# Skipped folders are never even read: up2s3 walks the tree itself, pruning
+# skipped folders, and hands aws a temporary tree of symlinks to just the
+# files that should be considered. Always skipped: .claude, .git, up2s3 and
+# upload.sh in the folder you run from; .DS_Store and .up2s3 files anywhere.
+#
+# Every uploaded file gets "Cache-Control: no-cache" (see CACHE_CONTROL), so
+# browsers check for a newer copy on every load instead of guessing.
 
 set -euo pipefail
 
 BUCKET="go.brianellissound.com"
+
+# Cache-Control header set on every uploaded file. "no-cache" still lets
+# browsers keep a copy, but they must check with the server before using it
+# (a cheap 304 when nothing changed), so a fresh upload shows on the next load.
+# Without it S3 sends no Cache-Control, and browsers guess a lifetime from
+# Last-Modified (about 10% of the file's age), often holding stale copies for
+# days. CloudFront (E1Y9BNPPNFZG2I) has all TTLs at 0, so it already
+# revalidates every request and needs no invalidation.
+CACHE_CONTROL="no-cache"
 
 # Safety thresholds: if an upload would push more than this many files, or more
 # than this many bytes, ask for confirmation before proceeding.
@@ -29,16 +61,6 @@ CONFIRM_BYTES=$((500 * 1024 * 1024))   # 500 MiB
 # afterwards to regenerate the site's root index.html. Skipped (with a
 # notice) if the script isn't present/executable on this machine.
 INDEX_UPDATE_SCRIPT="/Users/brian/Documents/cs/web/index/update.sh"
-
-# Excludes shared by the dry-run and the real sync so the counts match.
-EXCLUDES=(
-  --exclude ".claude/*"
-  --exclude ".git/*"
-  --exclude ".DS_Store"
-  --exclude "*/.DS_Store"
-  --exclude "up2s3"
-  --exclude "upload.sh"
-)
 
 # ---- helpers ----------------------------------------------------------------
 err()  { printf '\033[31merror:\033[0m %s\n' "$1" >&2; }
@@ -51,6 +73,17 @@ human() {
     i=1; while (b>=1024 && i<6){ b/=1024; i++ }
     if (i==1) printf "%d %s", b, u[i]; else printf "%.1f %s", b, u[i];
   }'
+}
+
+# Prints a prompt and reads the answer from the terminal into REPLY.
+ask_tty() {
+  if [ ! -t 0 ] && [ ! -e /dev/tty ]; then
+    err "confirmation needed, but there is no terminal to ask. Aborting."
+    exit 1
+  fi
+  printf '%s' "$1" >&2
+  REPLY=""
+  if [ -e /dev/tty ]; then read -r REPLY < /dev/tty; else read -r REPLY; fi
 }
 
 # ---- preflight: aws CLI present --------------------------------------------
@@ -112,10 +145,93 @@ if [ -z "$(find "$SRC_DIR" -maxdepth 1 -mindepth 1 ! -name '.DS_Store' -print -q
   exit 1
 fi
 
+# ---- scratch space (removed on exit) ---------------------------------------
+WORK="$(mktemp -d -t up2s3)"
+trap 'rm -rf "$WORK"' EXIT
+STAGE="$WORK/stage"      # symlink tree of the files to consider
+mkdir "$STAGE"
+
+# ---- tree walker -----------------------------------------------------------
+# Walks SRC_DIR, reading each folder's .up2s3 before looking at its entries,
+# and never descends into a skipped folder. Every file that survives is
+# symlinked into STAGE at the same relative path.
+# Output lines: "IGNORE\t<rel path of .up2s3>\t<rule count>" and "FILES\t<n>".
+WALKER="$(cat <<'PERL'
+use strict; use warnings; use File::Path qw(make_path);
+my ($src, $stage) = @ARGV;
+my @rules = (
+  qr{^(?:\.claude|\.git|up2s3|upload\.sh)$},   # only in the folder you run from
+  qr{(?:^|/)(?:\.DS_Store|\.up2s3)$},          # anywhere
+);
+my $count = 0;
+
+# glob -> regex: * (and **) cross folders, ? is one char, [..] a class.
+sub g2re {
+  my ($g) = @_; my $r = '';
+  while ($g =~ /\G(\*+|\?|\[!?[^\]]+\]|.)/gs) {
+    my $t = $1;
+    if    ($t =~ /^\*/)                 { $r .= '.*' }
+    elsif ($t eq '?')                   { $r .= '[^/]' }
+    elsif ($t =~ /^\[/ && length $t > 1) { (my $c = $t) =~ s/^\[!/[^/; $r .= $c }
+    else                                { $r .= quotemeta $t }
+  }
+  return $r;
+}
+
+sub parse {
+  my ($file, $base) = @_;
+  my $shown = "${base}.up2s3";
+  open(my $fh, '<', $file) or do { warn "up2s3: cannot read $shown: $!\n"; return };
+  my ($n, $ln) = (0, 0);
+  while (my $l = <$fh>) {
+    $ln++;
+    $l =~ s/\r?\n\z//; $l =~ s/^\s+//; $l =~ s/\s+\z//;
+    next if $l eq '' || $l =~ /^#/;
+    if ($l =~ /^!/) {
+      print STDERR "\e[33mwarning:\e[0m $shown:$ln: \"!\" negation is not supported — line skipped.\n";
+      next;
+    }
+    $l =~ s{/+\z}{};
+    next if $l eq '';
+    my $re;
+    if ($l =~ m{/}) { (my $p = $l) =~ s{^/+}{}; $re = '^' . quotemeta($base) . g2re($p) . '$' }
+    else            { $re = '^' . quotemeta($base) . '(?:.*/)?' . g2re($l) . '$' }
+    push @rules, qr/$re/s; $n++;
+  }
+  close $fh;
+  print "IGNORE\t$shown\t$n\n";
+}
+
+sub walk {
+  my ($rel) = @_;
+  my $abs  = $rel eq '' ? $src : "$src/$rel";
+  my $base = $rel eq '' ? ''   : "$rel/";
+  parse("$abs/.up2s3", $base) if -f "$abs/.up2s3";
+  opendir(my $dh, $abs) or do { warn "up2s3: cannot read $abs: $!\n"; return };
+  my @ents = sort grep { $_ ne '.' && $_ ne '..' } readdir $dh;
+  closedir $dh;
+  ENTRY: for my $e (@ents) {
+    my $r = "$base$e";
+    for my $re (@rules) { next ENTRY if $r =~ $re }
+    my $p = "$abs/$e";
+    if (-d $p) { walk($r) }
+    elsif (-f _) {
+      my $d = "$stage/$base";
+      make_path($d) unless -d $d;
+      symlink($p, "$stage/$r") or die "up2s3: could not stage $r: $!\n";
+      $count++;
+    }
+  }
+}
+
+walk('');
+print "FILES\t$count\n";
+PERL
+)"
+
 # ---- preflight: are we logged in? ------------------------------------------
-if ! IDENTITY="$(aws sts get-caller-identity --query Arn --output text 2>/tmp/up2s3_sts_err)"; then
-  STS_ERR="$(cat /tmp/up2s3_sts_err 2>/dev/null || true)"
-  rm -f /tmp/up2s3_sts_err
+if ! IDENTITY="$(aws sts get-caller-identity --query Arn --output text 2>"$WORK/sts_err")"; then
+  STS_ERR="$(cat "$WORK/sts_err" 2>/dev/null || true)"
   err "not authenticated with AWS."
   case "$STS_ERR" in
     *ExpiredToken*|*expired*)
@@ -128,21 +244,65 @@ if ! IDENTITY="$(aws sts get-caller-identity --query Arn --output text 2>/tmp/up
   esac
   exit 1
 fi
-rm -f /tmp/up2s3_sts_err
 
 DEST="s3://$BUCKET/$PREFIX/"
+
+# ---- guard: does this root folder already exist in the bucket? -------------
+# Running from the wrong directory usually means a folder name the bucket has
+# never seen. Check BEFORE the (possibly slow) analysis, and require an
+# explicit yes to create a brand-new root folder.
+if PREFIX_COUNT="$(aws s3api list-objects-v2 --bucket "$BUCKET" --prefix "$PREFIX/" \
+      --max-keys 1 --query 'KeyCount' --output text 2>/dev/null)"; then
+  if [ "$PREFIX_COUNT" = "0" ]; then
+    info ""
+    printf '\033[33mwarning:\033[0m the folder "%s" does not exist in s3://%s/ yet.\n' "$PREFIX" "$BUCKET" >&2
+    info "  Source : $SRC_DIR"
+    info "If you meant to update an existing folder, you're probably in the wrong directory."
+    ask_tty "Create new root folder of name \"$PREFIX\"? [y/N] "
+    case "$REPLY" in
+      [yY]|[yY][eE][sS]) info "" ;;
+      *) err "aborted — nothing was uploaded."; exit 1 ;;
+    esac
+  fi
+else
+  printf '\033[33mwarning:\033[0m could not check whether "%s" exists in s3://%s/.\n' "$PREFIX" "$BUCKET" >&2
+  ask_tty "Continue anyway (this may create a new root folder \"$PREFIX\")? [y/N] "
+  case "$REPLY" in
+    [yY]|[yY][eE][sS]) info "" ;;
+    *) err "aborted — nothing was uploaded."; exit 1 ;;
+  esac
+fi
 
 # ---- diagnostics: what would sync upload? ----------------------------------
 info "Identity    : $IDENTITY"
 info "Source      : $SRC_DIR"
 info "Destination : $DEST"
 info ""
+info "Scanning files..."
+
+if ! WALK_OUT="$(perl -e "$WALKER" "$SRC_DIR" "$STAGE")"; then
+  err "could not scan '$SRC_DIR'."
+  exit 1
+fi
+SCANNED=0
+IGNORE_LINES=()
+while IFS=$'\t' read -r kind a b; do
+  case "$kind" in
+    IGNORE) IGNORE_LINES+=("  $a  ($b rule(s))") ;;
+    FILES)  SCANNED="$a" ;;
+  esac
+done <<< "$WALK_OUT"
+if [ "${#IGNORE_LINES[@]}" -gt 0 ]; then
+  info "Ignore files: ${#IGNORE_LINES[@]} .up2s3 file(s)"
+  for l in "${IGNORE_LINES[@]}"; do info "$l"; done
+fi
+info "Files considered: $SCANNED"
+info ""
 info "Analyzing changes..."
 
 # 1) Ask sync (dry run) exactly which files it would upload.
-if ! DRY="$(aws s3 sync "$SRC_DIR" "$DEST" --dryrun --no-progress "${EXCLUDES[@]}" 2>/tmp/up2s3_dry_err)"; then
-  DRY_ERR="$(cat /tmp/up2s3_dry_err 2>/dev/null || true)"
-  rm -f /tmp/up2s3_dry_err
+if ! DRY="$(aws s3 sync "$STAGE" "$DEST" --dryrun --no-progress 2>"$WORK/dry_err")"; then
+  DRY_ERR="$(cat "$WORK/dry_err" 2>/dev/null || true)"
   err "could not analyze the bucket."
   case "$DRY_ERR" in
     *AccessDenied*|*"Access Denied"*) info "Access denied listing s3://$BUCKET/$PREFIX/ — you may lack s3:ListBucket permission." ;;
@@ -152,53 +312,44 @@ if ! DRY="$(aws s3 sync "$SRC_DIR" "$DEST" --dryrun --no-progress "${EXCLUDES[@]
   esac
   exit 1
 fi
-rm -f /tmp/up2s3_dry_err
 
 # 2) Build the set of existing object keys under the prefix (for overwrite count).
 #    Degrade gracefully if listing isn't permitted.
-EXISTING="$(mktemp)"; trap 'rm -f "$EXISTING"' EXIT
+EXISTING="$WORK/existing"
 LIST_OK=1
 if ! aws s3api list-objects-v2 --bucket "$BUCKET" --prefix "$PREFIX/" \
       --query 'Contents[].Key' --output text 2>/dev/null | tr '\t' '\n' > "$EXISTING"; then
   LIST_OK=0
+  : > "$EXISTING"
 fi
 
-# 3) Walk the dry-run plan: count files, sum sizes, count overwrites.
-COUNT=0
-TOTAL=0
-OVERWRITE=0
-NEW_HTML=0
-while IFS= read -r line; do
-  case "$line" in
-    "(dryrun) upload:"*" to s3://"*) ;;   # an upload action
-    *) continue ;;
-  esac
-  # Destination is everything after the final " to s3://"; robust to spaces.
-  DST="${line##* to s3://}"          # -> bucket/prefix/key
-  KEY="${DST#"$BUCKET"/}"            # -> prefix/key
-  REL="${KEY#"$PREFIX"/}"           # -> path relative to SRC_DIR
-  LOCAL="$SRC_DIR/$REL"
+# 3) Turn the dry-run plan into relative paths, then count files, sum sizes
+#    and count overwrites in one batched pass.
+PLAN="$WORK/plan"; SIZES="$WORK/sizes"; CHANGES="$WORK/changes"
+printf '%s\n' "$DRY" | awk -v d=" to s3://$BUCKET/$PREFIX/" '
+  index($0, "(dryrun) upload: ") == 1 {
+    s = $0; r = ""
+    while ((i = index(s, d)) > 0) { r = substr(s, i + length(d)); s = r }
+    if (r != "") print r
+  }' > "$PLAN"
 
-  COUNT=$((COUNT + 1))
-  if [ -f "$LOCAL" ]; then
-    SZ="$(stat -f%z "$LOCAL" 2>/dev/null || echo 0)"
-    TOTAL=$((TOTAL + SZ))
-  fi
-
-  IS_OVER=0
-  if [ "$LIST_OK" -eq 1 ] && grep -Fxq "$KEY" "$EXISTING"; then
-    IS_OVER=1
-    OVERWRITE=$((OVERWRITE + 1))
-  fi
-
-  # A *new* .html key changes the site index; an overwrite of an existing
-  # one does not. (If we couldn't list the bucket, IS_OVER stays 0, so we
-  # err on the side of refreshing.)
-  case "$KEY" in
-    *.html)
-      [ "$IS_OVER" -eq 0 ] && NEW_HTML=$((NEW_HTML + 1)) ;;
-  esac
-done <<< "$DRY"
+COUNT=0; TOTAL=0; OVERWRITE=0; NEW_HTML=0
+if [ -s "$PLAN" ]; then
+  (cd "$STAGE" && tr '\n' '\0' < "$PLAN" | xargs -0 stat -L -f '%z') > "$SIZES"
+  # "+" = brand new (or unknown when we can't list the bucket), "~" = overwrite.
+  # A *new* .html key changes the site index; an overwrite does not.
+  read -r COUNT TOTAL OVERWRITE NEW_HTML < <(
+    paste -d '\t' "$SIZES" "$PLAN" | awk -F'\t' -v pre="$PREFIX/" -v listok="$LIST_OK" -v out="$CHANGES" '
+      FILENAME == ARGV[1] { ex[$0] = 1; next }
+      {
+        sz = $1; rel = substr($0, length($1) + 2)
+        n++; total += sz
+        if (listok && ((pre rel) in ex)) { ow++; print "  ~ " rel "  (overwrite)" > out }
+        else { if (rel ~ /\.html$/) nh++; print "  + " rel > out }
+      }
+      END { printf "%d %.0f %d %d\n", n, total, ow, nh }' "$EXISTING" -
+  )
+fi
 
 NEW=$((COUNT - OVERWRITE))
 
@@ -221,44 +372,44 @@ if [ "$COUNT" -eq 0 ]; then
   exit 0
 fi
 
-# ---- guard: large uploads need confirmation --------------------------------
-# Crossing either threshold is a strong hint that up2s3 is pointed at the wrong
-# folder, so make the user confirm the destination before anything ships.
+# ---- per-file summary of changes -------------------------------------------
+# List every file that will be uploaded so the user can eyeball it before
+# confirming. Cap the printed list so a huge upload doesn't flood the terminal.
+LIST_CAP=50
+info "Changes to upload:"
+head -n "$LIST_CAP" "$CHANGES"
+if [ "$COUNT" -gt "$LIST_CAP" ]; then
+  info "  ... and $((COUNT - LIST_CAP)) more"
+fi
+info ""
+
+# ---- confirmation: always ask before uploading -----------------------------
+# Every upload is confirmed. Crossing a size/file threshold adds an extra
+# warning, since it often means up2s3 is pointed at the wrong folder.
 if [ "$COUNT" -gt "$CONFIRM_FILES" ] || [ "$TOTAL" -gt "$CONFIRM_BYTES" ]; then
   printf '\033[33mwarning:\033[0m this is a large upload (%d files, %s).\n' "$COUNT" "$(human "$TOTAL")" >&2
-  info "Make sure you are in the right folder:"
-  info "  Source      : $SRC_DIR"
-  info "  Destination : $DEST"
-  info ""
-  if [ ! -t 0 ] && [ ! -e /dev/tty ]; then
-    err "large upload needs confirmation, but there is no terminal to ask. Aborting."
-    exit 1
-  fi
-  printf 'Continue with the upload? [y/N] ' >&2
-  REPLY=""
-  if [ -e /dev/tty ]; then
-    read -r REPLY < /dev/tty
-  else
-    read -r REPLY
-  fi
-  case "$REPLY" in
-    [yY]|[yY][eE][sS]) info "" ;;
-    *) err "aborted — nothing was uploaded."; exit 1 ;;
-  esac
 fi
+info "Make sure you are in the right folder:"
+info "  Source      : $SRC_DIR"
+info "  Destination : $DEST"
+info ""
+ask_tty "Continue with the upload? [y/N] "
+case "$REPLY" in
+  [yY]|[yY][eE][sS]) info "" ;;
+  *) err "aborted — nothing was uploaded."; exit 1 ;;
+esac
 
 # ---- the real upload --------------------------------------------------------
 info "Uploading (additive only, no deletes)..."
 info ""
 
 set +e
-aws s3 sync "$SRC_DIR" "$DEST" --no-progress "${EXCLUDES[@]}" \
-  2> >(tee /tmp/up2s3_sync_err >&2)
+aws s3 sync "$STAGE" "$DEST" --no-progress --cache-control "$CACHE_CONTROL" \
+  2> >(tee "$WORK/sync_err" >&2)
 STATUS=$?
 set -e
 
-SYNC_ERR="$(cat /tmp/up2s3_sync_err 2>/dev/null || true)"
-rm -f /tmp/up2s3_sync_err
+SYNC_ERR="$(cat "$WORK/sync_err" 2>/dev/null || true)"
 
 if [ "$STATUS" -ne 0 ]; then
   err "upload failed (aws exit code $STATUS)."
